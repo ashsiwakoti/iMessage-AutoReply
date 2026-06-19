@@ -238,8 +238,184 @@ assert lvl3 == "RED" and auto3 is False, "unknown level -> RED"
 _, auto4, _, _ = classify.enforce_gate(
     {"level": "GREEN", "auto_send": True, "reply": "ok", "reason": "r"})
 assert auto4 is True, "GREEN may auto_send"
+# GREEN whose reply leaks sensitive content must be DOWNGRADED (no auto_send)
+for bad in ("my address is 742 Evergreen Terrace",
+            "venmo me $20", "call me at 555-123-4567",
+            "see http://example.com", "email me at a@b.com"):
+    _, autob, _, _ = classify.enforce_gate(
+        {"level": "GREEN", "auto_send": True, "reply": bad, "reason": "r"})
+    assert autob is False, ("sensitive GREEN reply must not auto_send", bad)
+# A plainly-safe GREEN reply still auto-sends
+_, autoc, _, _ = classify.enforce_gate(
+    {"level": "GREEN", "auto_send": True, "reply": "omw see you soon", "reason": "r"})
+assert autoc is True, "safe GREEN reply still auto-sends"
 print("gate-ok")
 PY
-ok "gate enforcement"
+ok "gate enforcement (incl. sensitive-reply downgrade)"
+
+# --- 8. DRY_RUN fails SAFE on non-canonical values -------------------------
+echo "[8] DRY_RUN that isn't exactly 'false' never sends (fail-safe)"
+# 8a: a typo'd value ("1") must behave as dry-run, not live.
+reset_state
+make_config "true" "1"
+seed_watermark 0
+"$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "DRY_RUN=1 sends nothing"
+assert_eq "$(count_lines "$DRAFTS")" "0" "DRY_RUN=1 drafts nothing"
+[ "$(grep -c 'DRY_RUN would' "$STATE_DIR/gate.log")" -ge 1 ] || fail "DRY_RUN=1 should still classify+log"
+# 8b: DRY_RUN omitted entirely must default to dry-run, not live.
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+ALLOWLIST=( "+15550001111" )
+CHATDB="$CHATDB"
+EOF
+seed_watermark 0
+"$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "missing DRY_RUN defaults to dry-run (no sends)"
+ok "DRY_RUN fail-safe"
+
+# --- 9. allow-list normalization -------------------------------------------
+echo "[9] allow-list matches across phone formatting / email case, but not loosely"
+NORMDB="$TMP/norm.db"
+python3 - "$NORMDB" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("""
+CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB,
+  handle_id INTEGER, is_from_me INTEGER, date INTEGER);
+""")
+c.executemany("INSERT INTO handle (ROWID, id) VALUES (?,?)", [
+    (1, "+15550001111"),        # matches a messily-formatted allow-list entry
+    (2, "friend@icloud.com"),   # matches a differently-cased email entry
+    (3, "5550002222"),          # no country code -> must NOT match "+1555..."
+])
+c.executemany("INSERT INTO message (ROWID,text,attributedBody,handle_id,is_from_me)"
+              " VALUES (?,?,?,?,?)", [
+    (1, "hi", None, 1, 0),
+    (2, "hi", None, 2, 0),
+    (3, "hi", None, 3, 0),
+])
+c.commit(); c.close()
+PY
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+DRY_RUN="false"
+ALLOWLIST=( "+1 (555) 000-1111" "Friend@iCloud.COM" "+1-555-000-3333" )
+CHATDB="$NORMDB"
+EOF
+seed_watermark 0
+CHATDB="$NORMDB" "$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "2" "formatted phone + cased email both auto-sent"
+grep -q '+15550001111|' "$SEND_LOG" || fail "messily-formatted phone entry matched"
+grep -q 'friend@icloud.com|' "$SEND_LOG" || fail "differently-cased email entry matched"
+grep -q '5550002222|' "$SEND_LOG" && fail "no-country-code number must NOT match +1 entry"
+grep -q '5550002222' "$DRAFTS" || fail "no-country-code GREEN should fall through to a draft"
+ok "allow-list normalization (and conservative non-match)"
+
+# --- 10. classifier default works from a path containing spaces ------------
+echo "[10] default classifier invocation survives a repo path with spaces"
+SPACED="$TMP/has space/repo"
+mkdir -p "$SPACED/bin" "$SPACED/lib"
+cp "$BIN" "$SPACED/bin/imessage-reply-gate"
+cp "$REPO_ROOT/lib/read_messages.py" "$SPACED/lib/read_messages.py"
+# A network-free stub installed AS lib/classify.py, so the default code path
+# (python3 "$LIB_DIR/classify.py") is what runs. If the spaced path were
+# word-split, python3 would fail to find it and nothing would send.
+cat > "$SPACED/lib/classify.py" <<'PY'
+import argparse, base64, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+a = p.parse_args()
+b = lambda s: base64.b64encode(s.encode()).decode()
+sys.stdout.write("\t".join(["GREEN", "true", b("ok"), b("spaced")]) + "\n")
+PY
+reset_state
+make_config "true" "false"   # ALLOWLIST=( "+15550001111" ), CHATDB=$CHATDB
+seed_watermark 0
+( unset CLASSIFIER_CMD; CHATDB="$CHATDB" "$SPACED/bin/imessage-reply-gate" run >/dev/null )
+[ "$(count_lines "$SEND_LOG")" -ge 1 ] || fail "default classifier never ran from a spaced path"
+grep -q '+15550001111|' "$SEND_LOG" || fail "spaced-path classifier produced the expected send"
+ok "spaced-path default classifier"
+
+# --- 11. content is passed as data, never shell/AppleScript-evaluated ------
+echo "[11] injection-laden reply/reason are passed verbatim, not executed"
+PWNED="$TMP/pwned"
+INJ="$TMP/inj_classify.py"
+cat > "$INJ" <<'PY'
+import argparse, base64, os, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+a = p.parse_args()
+text = base64.b64decode(a.text_b64).decode("utf-8", "replace").lower()
+b = lambda s: base64.b64encode(s.encode()).decode()
+evil = 'evil"; $(touch ' + os.environ["PWNED"] + ') `id` \\done'
+if "angry" in text:                       # RED -> NOTIFY carries evil reason
+    sys.stdout.write("\t".join(["RED", "false", b(""), b(evil)]) + "\n")
+else:                                      # GREEN -> SEND carries evil reply
+    sys.stdout.write("\t".join(["GREEN", "true", b(evil), b(evil)]) + "\n")
+PY
+reset_state
+make_config "true" "false"
+seed_watermark 0
+PWNED="$PWNED" CLASSIFIER_CMD="python3 $INJ" "$BIN" run >/dev/null
+[ -e "$PWNED" ] && fail "command substitution in model content was EXECUTED"
+grep -Fq 'evil"; $(touch' "$SEND_LOG" || fail "reply not passed verbatim to send"
+grep -Fq '$(touch' "$NOTIFY_LOG" || fail "reason not passed verbatim to notify"
+ok "no injection from model-supplied content"
+
+# --- 12. corrupt watermark fails closed (no history replay) -----------------
+echo "[12] a non-numeric watermark refuses to process and is left intact"
+reset_state
+make_config "true" "false"
+seed_watermark "garbage"
+"$BIN" run >/dev/null || true   # cmd_run returns nonzero by design here
+assert_eq "$(count_lines "$SEND_LOG")" "0" "corrupt watermark sends nothing"
+assert_eq "$(cat "$WATERMARK")" "garbage" "corrupt watermark left untouched for repair"
+grep -q 'watermark is not a number' "$STATE_DIR/gate.log" || fail "should log the corruption"
+ok "watermark integrity guard"
+
+# --- 13. empty reply field must not slide the reason into the reply slot -----
+echo "[13] a GREEN with an empty reply never auto-sends the reason text"
+EMPTYSTUB="$TMP/empty_classify.py"
+cat > "$EMPTYSTUB" <<'PY'
+import argparse, base64, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+p.parse_args()
+b = lambda s: base64.b64encode(s.encode()).decode()
+# GREEN + auto but an EMPTY reply, with a distinctive reason. base64("") is the
+# empty string, so this exercises the empty-TSV-field path.
+sys.stdout.write("\t".join(["GREEN", "true", b(""), b("REASONLEAKTOKEN")]) + "\n")
+PY
+reset_state
+make_config "true" "false"
+seed_watermark 1
+CLASSIFIER_CMD="python3 $EMPTYSTUB" "$BIN" run >/dev/null
+grep -Fq 'REASONLEAKTOKEN' "$SEND_LOG" && fail "reason text leaked into the sent reply"
+ok "empty reply field parsed safely"
+
+# --- 14. orchestrator backstop: sensitive GREEN reply -> draft, not send ----
+echo "[14] a GREEN auto reply that leaks an address is drafted, never sent"
+ADDRSTUB="$TMP/addr_classify.py"
+cat > "$ADDRSTUB" <<'PY'
+import argparse, base64, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+p.parse_args()
+b = lambda s: base64.b64encode(s.encode()).decode()
+# GREEN + auto, but the reply leaks a street address. The orchestrator's
+# independent guard (reply_is_sensitive) must downgrade this to a draft even
+# though the stub never calls classify.enforce_gate.
+sys.stdout.write("\t".join(["GREEN", "true", b("sure, come to 742 Evergreen Terrace"), b("addr")]) + "\n")
+PY
+reset_state
+make_config "true" "false"           # ALLOWLIST=( "+15550001111" )
+seed_watermark 1                      # process rowid 2 (allow-listed) onward
+CLASSIFIER_CMD="python3 $ADDRSTUB" "$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "address-leaking GREEN is never auto-sent"
+grep -q '+15550001111' "$DRAFTS" || fail "address-leaking GREEN to allow-listed handle became a draft"
+grep -q '742 Evergreen Terrace' "$DRAFTS" || fail "the drafted reply text is preserved for review"
+ok "sensitive-reply backstop (orchestrator)"
 
 echo "== all $PASS checks passed =="

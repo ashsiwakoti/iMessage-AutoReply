@@ -39,9 +39,13 @@ load_config() {
   # shellcheck disable=SC1090
   source "$CONFIG_FILE"
 
-  # Defaults — both master switches are OFF unless explicitly enabled.
+  # Defaults — both master switches fail SAFE.
+  #   ENABLED : anything other than exactly "true" => disabled (does nothing).
+  #   DRY_RUN : anything other than exactly "false" => dry-run (never sends).
+  # So a missing/typo'd value ("1", "yes", "True", unset) can never go live by
+  # accident; going live requires ENABLED="true" AND DRY_RUN="false" exactly.
   ENABLED="${ENABLED:-false}"
-  DRY_RUN="${DRY_RUN:-false}"
+  DRY_RUN="${DRY_RUN:-true}"
   ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-opus-4-8}"
   ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
   CHATDB="${CHATDB:-$HOME/Library/Messages/chat.db}"
@@ -54,8 +58,10 @@ load_config() {
   export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
   export ANTHROPIC_MODEL ANTHROPIC_BASE_URL CHATDB
 
-  # Classifier command (overridable so tests can stub the model).
-  CLASSIFIER_CMD="${CLASSIFIER_CMD:-python3 $LIB_DIR/classify.py}"
+  # CLASSIFIER_CMD is an OPTIONAL override (tests stub the model with it). When
+  # unset, run_classifier invokes lib/classify.py directly with a quoted path,
+  # so a repo path containing spaces still works.
+  CLASSIFIER_CMD="${CLASSIFIER_CMD:-}"
 }
 
 # --- state (XDG) -----------------------------------------------------------
@@ -76,8 +82,16 @@ log() {
 
 # --- small helpers ---------------------------------------------------------
 b64decode() {
-  # Portable base64 decode (avoids GNU -d vs BSD -D differences).
-  python3 -c 'import sys,base64; sys.stdout.write(base64.b64decode(sys.argv[1]).decode("utf-8","replace"))' "$1"
+  # Portable base64 decode (avoids GNU -d vs BSD -D differences). Tolerant of
+  # garbage: a malformed/garbled classifier field decodes to empty rather than
+  # raising, which under `set -e` would otherwise abort the whole pass.
+  python3 -c '
+import sys, base64
+try:
+    sys.stdout.write(base64.b64decode(sys.argv[1]).decode("utf-8", "replace"))
+except Exception:
+    pass
+' "$1"
 }
 
 read_messages() {
@@ -87,15 +101,69 @@ read_messages() {
 run_classifier() {
   # args: <handle> <text-b64>  -> prints "LEVEL\tAUTO\tB64REPLY\tB64REASON"
   local handle="$1" text_b64="$2"
-  local -a cmd
-  read -r -a cmd <<< "$CLASSIFIER_CMD"
-  "${cmd[@]}" --handle "$handle" --text-b64 "$text_b64"
+  if [ -n "${CLASSIFIER_CMD:-}" ]; then
+    # Explicit override (e.g. the test stub). Word-split as a command line.
+    local -a cmd
+    read -r -a cmd <<< "$CLASSIFIER_CMD"
+    "${cmd[@]}" --handle "$handle" --text-b64 "$text_b64"
+  else
+    # Default: invoke the bundled classifier with a properly quoted path.
+    python3 "$LIB_DIR/classify.py" --handle "$handle" --text-b64 "$text_b64"
+  fi
+}
+
+normalize_handle() {
+  # Canonicalize a handle for allow-list comparison. Applied SYMMETRICALLY to
+  # both the chat.db handle and every ALLOWLIST entry so that formatting/case
+  # differences don't silently change the gate (a near-miss would otherwise
+  # turn an intended auto-reply into a draft, eroding trust).
+  #
+  # It is deliberately conservative — it NEVER merges two distinct numbers:
+  #   * email (contains '@'): strip whitespace, lowercase.
+  #   * phone-ish: keep a leading '+' (country-code marker), then keep only
+  #     digits (drops spaces, dashes, dots, parens). It does NOT invent a
+  #     country code, so "5551234567" still won't match "+15551234567".
+  # Portable to macOS's stock bash 3.2 (no ${var,,}); uses tr.
+  local h trimmed
+  h="$1"
+  trimmed="$(printf '%s' "$h" | tr -d '[:space:]')"
+  case "$trimmed" in
+    *@*) printf '%s' "$trimmed" | tr 'A-Z' 'a-z' ;;
+    *)
+      local plus=""
+      case "$trimmed" in +*) plus="+" ;; esac
+      printf '%s%s' "$plus" "$(printf '%s' "$trimmed" | tr -cd '0-9')"
+      ;;
+  esac
+}
+
+reply_is_sensitive() {
+  # Exit 0 if the reply contains content that must never be auto-sent without
+  # review (links, payment/money info, emails, street addresses, phone numbers).
+  # Conservative — used only to DOWNGRADE a GREEN auto-send to a draft.
+  python3 - "$1" <<'PY'
+import re, sys
+reply = sys.argv[1] if len(sys.argv) > 1 else ""
+pats = [
+    r"https?://|www\.",
+    r"\$\s?\d|\b(venmo|zelle|cash\s?app|paypal|account\s+number|routing\s+number|wire\s+transfer)\b",
+    r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b",
+    r"\b\d{1,6}\s+\w+(?:\s+\w+){0,4}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|ct|court|way|pl|place|apt|suite|ste|unit|ter|terrace|cir|circle|hwy|highway|pkwy|parkway|sq|square|trl|trail|loop|row|crescent)\b",
+    r"\+?\d[\d\-.\s()]{6,}\d",
+]
+sys.exit(0 if any(re.search(p, reply, re.I) for p in pats) else 1)
+PY
 }
 
 in_allowlist() {
-  local handle="$1" entry
+  local handle nhandle entry
+  handle="$1"
+  nhandle="$(normalize_handle "$handle")"
+  # A blank/normalizes-to-empty handle (e.g. a group message with a NULL
+  # sender) must never match — not even a stray blank allow-list entry.
+  [ -n "$nhandle" ] || return 1
   for entry in ${ALLOWLIST[@]+"${ALLOWLIST[@]}"}; do
-    [ "$entry" = "$handle" ] && return 0
+    [ "$(normalize_handle "$entry")" = "$nhandle" ] && return 0
   done
   return 1
 }
@@ -125,8 +193,15 @@ notify() {
     "$IMSG_NOTIFY_CMD" "$title" "$message"
     return 0
   fi
-  # macOS notification; never fail the pass if this errors.
-  osascript -e "display notification \"${message//\"/\\\"}\" with title \"${title//\"/\\\"}\"" >/dev/null 2>&1 || true
+  # macOS notification. Pass title/message as `on run` arguments — never
+  # interpolate them into the script text — so message content (which can be
+  # model-supplied or attacker-influenced) can't inject or break AppleScript.
+  # Never fail the pass if this errors.
+  osascript \
+    -e 'on run {noteTitle, noteText}' \
+    -e '  display notification noteText with title noteTitle' \
+    -e 'end run' \
+    "$title" "$message" >/dev/null 2>&1 || true
 }
 
 save_draft() {
@@ -147,9 +222,23 @@ PY
 # --- per-message routing ---------------------------------------------------
 process_message() {
   local rowid="$1" handle="$2" text_b64="$3"
-  local out level auto b64reply b64reason
+  local out level auto b64reply b64reason rest tabs
   out="$(run_classifier "$handle" "$text_b64" 2>/dev/null || true)"
-  IFS=$'\t' read -r level auto b64reply b64reason <<< "$out"
+  out="${out%%$'\n'*}"   # keep only the first line
+
+  # Parse exactly four tab-separated fields WITHOUT collapsing empties. We must
+  # NOT use `IFS=$'\t' read`: TAB is IFS-whitespace, so an empty base64(reply)
+  # field (which RED — and any empty reply — produces) gets dropped, shifting
+  # `reason` into the reply slot. That could auto-send the reason text as the
+  # reply. Require exactly 3 tabs (4 fields) or fail safe to garbage -> RED.
+  tabs="${out//[!$'\t']/}"
+  if [ "${#tabs}" -eq 3 ]; then
+    level="${out%%$'\t'*}";     rest="${out#*$'\t'}"
+    auto="${rest%%$'\t'*}";     rest="${rest#*$'\t'}"
+    b64reply="${rest%%$'\t'*}"; b64reason="${rest#*$'\t'}"
+  else
+    level=""; auto=""; b64reply=""; b64reason=""
+  fi
 
   # Defensive normalization (the classifier already fails safe, but the
   # orchestrator never trusts its output blindly).
@@ -158,6 +247,21 @@ process_message() {
     *) level="RED"; auto="false"; b64reply=""; b64reason="" ;;
   esac
   [ "$level" = "GREEN" ] || auto="false"   # only GREEN may auto-send
+
+  # Decode the reply/reason up front (pure, no side effects) so the content
+  # guard below and the dry-run log both reflect the final routing.
+  local reply reason
+  reply="$(b64decode "${b64reply:-}")"
+  reason="$(b64decode "${b64reason:-}")"
+
+  # Defense in depth: even if the classifier marked this GREEN+auto, never
+  # auto-send a reply that looks like it leaks an address / contact / payment
+  # detail / link. Downgrade to a draft. (classify.py enforces the same rule;
+  # this is the orchestrator's independent backstop.)
+  if [ "$level" = "GREEN" ] && [ "$auto" = "true" ] && reply_is_sensitive "$reply"; then
+    auto="false"
+    reason="auto-send withheld: reply may contain an address/contact/payment/link; routed to draft"
+  fi
 
   # Decide the action.
   local action
@@ -169,14 +273,12 @@ process_message() {
     action="NOTIFY"
   fi
 
-  if [ "$DRY_RUN" = "true" ]; then
+  # Fail safe: ONLY an explicit DRY_RUN="false" performs side effects. Any other
+  # value (typo, unset, "1", "True") stays in dry-run and never sends.
+  if [ "$DRY_RUN" != "false" ]; then
     log "DRY_RUN would $action [$level] rowid=$rowid from=$handle"
     return 0
   fi
-
-  local reply reason
-  reply="$(b64decode "${b64reply:-}")"
-  reason="$(b64decode "${b64reason:-}")"
 
   case "$action" in
     SEND)
@@ -223,6 +325,15 @@ cmd_run() {
   local last maxseen
   last="$(cat "$WATERMARK_FILE")"
   : "${last:=0}"
+  # Fail closed on a corrupt watermark: do NOT coerce junk to 0, which would
+  # replay the entire history (and could auto-send to allow-listed contacts for
+  # old messages). Leave the file untouched so it can be inspected/repaired.
+  case "$last" in
+    ''|*[!0-9]*)
+      log "ERROR: watermark is not a number ('$last') — refusing to process; fix $WATERMARK_FILE"
+      return 1
+      ;;
+  esac
   maxseen="$last"
 
   local rowid handle text_b64
