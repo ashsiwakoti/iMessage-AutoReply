@@ -11,10 +11,11 @@ Design goals:
 Subcommands:
   --newest                 Print the newest message ROWID (for first-run baselining).
   --since ROWID            Print every *inbound* message with ROWID > ROWID as
-                           TSV lines: "<rowid>\t<handle>\t<base64(text)>".
-                           Handle and rowid are safe for tabs; the body is
-                           base64-encoded so newlines/tabs in messages can't
-                           corrupt the stream.
+                           TSV lines: "<rowid>\t<base64(handle)>\t<base64(text)>".
+                           BOTH the handle and the body are base64-encoded so a
+                           handle or message containing a tab/newline can never
+                           inject a field or forge an extra stream line. rowid is
+                           a SQLite INTEGER and is always tab/newline-free.
 
 Only stdlib is used.
 """
@@ -107,8 +108,12 @@ def cmd_since(conn, watermark):
         if not body.strip():
             # Skip non-text events (reactions, attachments-only, group joins).
             continue
-        b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-        out.write(f"{rowid}\t{handle}\t{b64}\n")
+        # Encode BOTH fields. A handle (or a group/NULL handle -> '') containing
+        # a tab/newline must not be able to slide into another field or forge a
+        # phantom row downstream; base64 has no tab/newline in its alphabet.
+        b64handle = base64.b64encode((handle or "").encode("utf-8")).decode("ascii")
+        b64body = base64.b64encode(body.encode("utf-8")).decode("ascii")
+        out.write(f"{rowid}\t{b64handle}\t{b64body}\n")
 
 
 def main(argv=None):

@@ -21,6 +21,9 @@ gate.log
 # Generated launchd agent (only the .template is tracked)
 launchd/*.plist
 
+# launchd logs, in case a user points them into the repo by mistake
+launchd-*.log
+
 # Test scratch
 tests/tmp/
 tests/*.db

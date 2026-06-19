@@ -4,7 +4,10 @@
 
   Setup:
     1. Replace __REPO_ROOT__ with the absolute path to this repo on your Mac
-       (e.g. /Users/you/iMessage-AutoReply).
+       (e.g. /Users/you/iMessage-AutoReply), and __STATE_DIR__ with the
+       absolute state dir (default /Users/you/.local/state/imessage-reply-gate;
+       create it with `mkdir -p`). The logs are written OUTSIDE the repo so
+       contact names / message activity are never accidentally committed.
     2. Optionally rename the file/label to your own reverse-DNS id.
     3. Copy it into place and load it:
          cp launchd/com.example.imessage-reply-gate.plist.template \
@@ -35,10 +38,11 @@
     <key>KeepAlive</key>
     <true/>
 
+    <!-- Logs live in the private state dir (owner-only), never inside the repo. -->
     <key>StandardOutPath</key>
-    <string>__REPO_ROOT__/launchd-stdout.log</string>
+    <string>__STATE_DIR__/launchd-stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>__REPO_ROOT__/launchd-stderr.log</string>
+    <string>__STATE_DIR__/launchd-stderr.log</string>
 
     <key>ProcessType</key>
     <string>Background</string>

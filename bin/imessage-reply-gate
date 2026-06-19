@@ -50,6 +50,19 @@ load_config() {
   ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
   CHATDB="${CHATDB:-$HOME/Library/Messages/chat.db}"
   WATCH_INTERVAL="${WATCH_INTERVAL:-15}"
+  # A non-numeric/empty WATCH_INTERVAL must never abort the watch loop under
+  # `set -e` (a failed `sleep` would silently kill the watcher). Fall back to 15.
+  case "$WATCH_INTERVAL" in
+    ''|*[!0-9]*|0) WATCH_INTERVAL="15" ;;
+  esac
+  # MAX_PER_PASS caps how many messages a single pass classifies, so a flood of
+  # inbound (group blast) or a replay can't run up an unbounded API bill. The
+  # remainder is handled on the next pass (the watermark only advances over the
+  # rows actually processed). Must be a positive integer; default 50.
+  MAX_PER_PASS="${MAX_PER_PASS:-50}"
+  case "$MAX_PER_PASS" in
+    ''|*[!0-9]*|0) MAX_PER_PASS="50" ;;
+  esac
   # ALLOWLIST may be unset; normalize to an empty array.
   if ! declare -p ALLOWLIST >/dev/null 2>&1; then
     ALLOWLIST=()
@@ -66,11 +79,46 @@ load_config() {
 
 # --- state (XDG) -----------------------------------------------------------
 init_state() {
+  # The state dir holds contact handles, drafted reply bodies, and a log of who
+  # was messaged — all private. Create everything owner-only (no group/other
+  # read) and tighten anything that already exists with looser perms.
+  umask 077
   STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/imessage-reply-gate"
   mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
   WATERMARK_FILE="$STATE_DIR/watermark"
   DRAFTS_FILE="$STATE_DIR/drafts.jsonl"
   LOG_FILE="$STATE_DIR/gate.log"
+  LOCK_DIR="$STATE_DIR/.lock"
+  local f
+  for f in "$WATERMARK_FILE" "$DRAFTS_FILE" "$LOG_FILE"; do
+    [ -e "$f" ] && chmod 600 "$f" 2>/dev/null || true
+  done
+}
+
+# --- single-instance lock (atomic mkdir; macOS stock bash has no flock) ------
+acquire_lock() {
+  # Returns 0 if we hold the lock, 1 if another LIVE instance holds it. A lock
+  # left by a crashed/SIGKILLed instance (dead pid) is reclaimed.
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+    return 0
+  fi
+  local owner=""
+  [ -f "$LOCK_DIR/pid" ] && read -r owner < "$LOCK_DIR/pid" 2>/dev/null || true
+  if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+    log "reclaiming stale lock from dead pid $owner"
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  log "another instance holds the lock ($LOCK_DIR) — skipping this pass"
+  return 1
+}
+release_lock() {
+  [ -n "${LOCK_DIR:-}" ] && rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 
 log() {
@@ -312,41 +360,91 @@ cmd_run() {
     return 0
   fi
 
+  # Take the single-instance lock BEFORE touching the watermark or sending, so a
+  # concurrent `watch` + manual `run` (or overlapping launchd) can't double-send
+  # every message or clobber the watermark. A blocked instance does nothing.
+  acquire_lock || return 0
+  local rc=0
+  _run_pass || rc=$?
+  release_lock
+  return $rc
+}
+
+# The actual pass, run while holding the lock.
+_run_pass() {
   # First run baselines to the newest message so we never reply to history.
   if [ ! -f "$WATERMARK_FILE" ]; then
     local newest
-    newest="$(read_messages --newest || echo 0)"
-    : "${newest:=0}"
+    # Distinguish "no messages yet" from "couldn't read chat.db". If the read
+    # FAILS (db missing, no Full Disk Access yet, volume not mounted), do NOT
+    # baseline to 0 — that would replay the entire history once the db becomes
+    # readable. Leave no watermark so the next run retries the baseline.
+    if ! newest="$(read_messages --newest)"; then
+      log "ERROR: could not read chat.db to baseline (Full Disk Access granted? db present?) — will retry, NOT baselining"
+      return 1
+    fi
+    case "$newest" in ''|*[!0-9]*) newest=0 ;; esac
     printf '%s\n' "$newest" > "$WATERMARK_FILE"
     log "first run: baselined watermark to $newest (no messages processed)"
     return 0
   fi
 
   local last maxseen
-  last="$(cat "$WATERMARK_FILE")"
-  : "${last:=0}"
-  # Fail closed on a corrupt watermark: do NOT coerce junk to 0, which would
-  # replay the entire history (and could auto-send to allow-listed contacts for
-  # old messages). Leave the file untouched so it can be inspected/repaired.
+  last="$(cat "$WATERMARK_FILE" 2>/dev/null || true)"
+  # Fail closed on a corrupt OR empty/truncated watermark. We must NOT coerce an
+  # empty value to 0 (a 0-byte file is exactly what a partial write after a crash
+  # leaves behind) — that would replay the entire history and could auto-send to
+  # allow-listed contacts for old messages. Leave the file untouched for repair.
   case "$last" in
     ''|*[!0-9]*)
-      log "ERROR: watermark is not a number ('$last') — refusing to process; fix $WATERMARK_FILE"
+      log "ERROR: watermark is empty or not a number ('$last') — refusing to process; fix $WATERMARK_FILE"
       return 1
       ;;
   esac
+
+  # Detect a chat.db restore/rebuild: if the stored watermark is ABOVE the newest
+  # ROWID, the db's ROWIDs reset, so `ROWID > watermark` would silently skip every
+  # new message forever. Re-baseline to the current newest (loudly) instead.
+  local newest_now
+  if newest_now="$(read_messages --newest 2>/dev/null)"; then
+    case "$newest_now" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$last" -gt "$newest_now" ]; then
+          log "WARNING: watermark ($last) > newest ROWID ($newest_now) — chat.db reset/restored; re-baselining to $newest_now to avoid silently skipping new messages"
+          last="$newest_now"
+          printf '%s\n' "$last" > "$WATERMARK_FILE"
+        fi
+        ;;
+    esac
+  fi
   maxseen="$last"
 
-  local rowid handle text_b64
-  while IFS=$'\t' read -r rowid handle text_b64; do
-    [ -z "${rowid:-}" ] && continue
+  local line rowid handle_b64 text_b64 handle rest count=0
+  # Parse WITHOUT `IFS=$'\t' read` (which collapses consecutive tabs): an empty
+  # handle field — a group chat / NULL sender emits base64("")="" — would slide
+  # the body into the handle slot. Split manually on the first two tabs, then
+  # base64-decode the handle (read_messages encodes it tab/newline-safe).
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    rowid="${line%%$'\t'*}";       rest="${line#*$'\t'}"
+    handle_b64="${rest%%$'\t'*}";  text_b64="${rest#*$'\t'}"
+    case "$rowid" in ''|*[!0-9]*) continue ;; esac
+    handle="$(b64decode "$handle_b64")"
     process_message "$rowid" "$handle" "$text_b64"
     if [ "$rowid" -gt "$maxseen" ]; then
       maxseen="$rowid"
     fi
+    count=$((count + 1))
+    if [ "$count" -ge "$MAX_PER_PASS" ]; then
+      log "reached MAX_PER_PASS=$MAX_PER_PASS this pass; remaining messages will be handled next pass"
+      break
+    fi
   done < <(read_messages --since "$last")
 
   # Advance the watermark only AFTER acting on the whole pass, so a crash
-  # re-reads rather than skips.
+  # re-reads rather than skips. (Crash recovery is therefore at-least-once: a
+  # SIGKILL mid-pass can re-send the last message; documented in README.)
   printf '%s\n' "$maxseen" > "$WATERMARK_FILE"
 }
 
@@ -356,7 +454,9 @@ cmd_watch() {
   log "watch: polling every ${WATCH_INTERVAL}s (ENABLED=$ENABLED DRY_RUN=$DRY_RUN)"
   while true; do
     cmd_run || log "run error (continuing)"
-    sleep "$WATCH_INTERVAL"
+    # Never let a bad sleep value abort the loop (WATCH_INTERVAL is already
+    # validated in load_config, but stay defensive under `set -e`).
+    sleep "$WATCH_INTERVAL" || sleep 15
   done
 }
 

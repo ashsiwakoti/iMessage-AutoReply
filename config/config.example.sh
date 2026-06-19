@@ -39,8 +39,14 @@ ALLOWLIST=(
 )
 
 # --- Optional --------------------------------------------------------------
-# Seconds between passes in `watch` mode.
+# Seconds between passes in `watch` mode. (A non-numeric value falls back to 15.)
 WATCH_INTERVAL="15"
+
+# Max messages classified per pass — a cost ceiling so a group blast or a
+# history replay can't run up an unbounded API bill. The remainder is handled
+# on the next pass (the watermark only advances over rows actually processed).
+# A non-numeric/zero value falls back to 50.
+MAX_PER_PASS="50"
 
 # Path to the Messages database. The default is correct for standard macOS.
 # CHATDB="$HOME/Library/Messages/chat.db"
