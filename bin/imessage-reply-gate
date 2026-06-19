@@ -137,6 +137,24 @@ normalize_handle() {
   esac
 }
 
+reply_is_sensitive() {
+  # Exit 0 if the reply contains content that must never be auto-sent without
+  # review (links, payment/money info, emails, street addresses, phone numbers).
+  # Conservative — used only to DOWNGRADE a GREEN auto-send to a draft.
+  python3 - "$1" <<'PY'
+import re, sys
+reply = sys.argv[1] if len(sys.argv) > 1 else ""
+pats = [
+    r"https?://|www\.",
+    r"\$\s?\d|\b(venmo|zelle|cash\s?app|paypal|account\s+number|routing\s+number|wire\s+transfer)\b",
+    r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b",
+    r"\b\d{1,6}\s+\w+(?:\s+\w+){0,4}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|ct|court|way|pl|place|apt|suite|ste|unit|ter|terrace|cir|circle|hwy|highway|pkwy|parkway|sq|square|trl|trail|loop|row|crescent)\b",
+    r"\+?\d[\d\-.\s()]{6,}\d",
+]
+sys.exit(0 if any(re.search(p, reply, re.I) for p in pats) else 1)
+PY
+}
+
 in_allowlist() {
   local handle nhandle entry
   handle="$1"
@@ -230,6 +248,21 @@ process_message() {
   esac
   [ "$level" = "GREEN" ] || auto="false"   # only GREEN may auto-send
 
+  # Decode the reply/reason up front (pure, no side effects) so the content
+  # guard below and the dry-run log both reflect the final routing.
+  local reply reason
+  reply="$(b64decode "${b64reply:-}")"
+  reason="$(b64decode "${b64reason:-}")"
+
+  # Defense in depth: even if the classifier marked this GREEN+auto, never
+  # auto-send a reply that looks like it leaks an address / contact / payment
+  # detail / link. Downgrade to a draft. (classify.py enforces the same rule;
+  # this is the orchestrator's independent backstop.)
+  if [ "$level" = "GREEN" ] && [ "$auto" = "true" ] && reply_is_sensitive "$reply"; then
+    auto="false"
+    reason="auto-send withheld: reply may contain an address/contact/payment/link; routed to draft"
+  fi
+
   # Decide the action.
   local action
   if [ "$level" = "GREEN" ] && [ "$auto" = "true" ] && in_allowlist "$handle"; then
@@ -246,10 +279,6 @@ process_message() {
     log "DRY_RUN would $action [$level] rowid=$rowid from=$handle"
     return 0
   fi
-
-  local reply reason
-  reply="$(b64decode "${b64reply:-}")"
-  reason="$(b64decode "${b64reason:-}")"
 
   case "$action" in
     SEND)

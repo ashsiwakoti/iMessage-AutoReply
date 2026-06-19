@@ -238,9 +238,20 @@ assert lvl3 == "RED" and auto3 is False, "unknown level -> RED"
 _, auto4, _, _ = classify.enforce_gate(
     {"level": "GREEN", "auto_send": True, "reply": "ok", "reason": "r"})
 assert auto4 is True, "GREEN may auto_send"
+# GREEN whose reply leaks sensitive content must be DOWNGRADED (no auto_send)
+for bad in ("my address is 742 Evergreen Terrace",
+            "venmo me $20", "call me at 555-123-4567",
+            "see http://example.com", "email me at a@b.com"):
+    _, autob, _, _ = classify.enforce_gate(
+        {"level": "GREEN", "auto_send": True, "reply": bad, "reason": "r"})
+    assert autob is False, ("sensitive GREEN reply must not auto_send", bad)
+# A plainly-safe GREEN reply still auto-sends
+_, autoc, _, _ = classify.enforce_gate(
+    {"level": "GREEN", "auto_send": True, "reply": "omw see you soon", "reason": "r"})
+assert autoc is True, "safe GREEN reply still auto-sends"
 print("gate-ok")
 PY
-ok "gate enforcement"
+ok "gate enforcement (incl. sensitive-reply downgrade)"
 
 # --- 8. DRY_RUN fails SAFE on non-canonical values -------------------------
 echo "[8] DRY_RUN that isn't exactly 'false' never sends (fail-safe)"
@@ -384,5 +395,27 @@ seed_watermark 1
 CLASSIFIER_CMD="python3 $EMPTYSTUB" "$BIN" run >/dev/null
 grep -Fq 'REASONLEAKTOKEN' "$SEND_LOG" && fail "reason text leaked into the sent reply"
 ok "empty reply field parsed safely"
+
+# --- 14. orchestrator backstop: sensitive GREEN reply -> draft, not send ----
+echo "[14] a GREEN auto reply that leaks an address is drafted, never sent"
+ADDRSTUB="$TMP/addr_classify.py"
+cat > "$ADDRSTUB" <<'PY'
+import argparse, base64, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+p.parse_args()
+b = lambda s: base64.b64encode(s.encode()).decode()
+# GREEN + auto, but the reply leaks a street address. The orchestrator's
+# independent guard (reply_is_sensitive) must downgrade this to a draft even
+# though the stub never calls classify.enforce_gate.
+sys.stdout.write("\t".join(["GREEN", "true", b("sure, come to 742 Evergreen Terrace"), b("addr")]) + "\n")
+PY
+reset_state
+make_config "true" "false"           # ALLOWLIST=( "+15550001111" )
+seed_watermark 1                      # process rowid 2 (allow-listed) onward
+CLASSIFIER_CMD="python3 $ADDRSTUB" "$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "address-leaking GREEN is never auto-sent"
+grep -q '+15550001111' "$DRAFTS" || fail "address-leaking GREEN to allow-listed handle became a draft"
+grep -q '742 Evergreen Terrace' "$DRAFTS" || fail "the drafted reply text is preserved for review"
+ok "sensitive-reply backstop (orchestrator)"
 
 echo "== all $PASS checks passed =="

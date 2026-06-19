@@ -27,6 +27,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -82,6 +83,38 @@ OUTPUT_SCHEMA = {
 }
 
 
+# Deterministic post-filter on the DRAFTED reply. The prompt tells the model
+# never to share addresses, contacts, money details, or links, but a prompt is
+# not a guarantee. These patterns catch the obvious leaks and DOWNGRADE an
+# otherwise-auto-sendable GREEN reply to a draft. They only ever flip
+# auto_send true -> false (safe direction), never the reverse.
+_SENSITIVE_PATTERNS = (
+    ("a link", re.compile(r"https?://|www\.", re.I)),
+    ("money/payment info", re.compile(
+        r"\$\s?\d|\b(venmo|zelle|cash\s?app|paypal|account\s+number|"
+        r"routing\s+number|wire\s+transfer)\b", re.I)),
+    ("an email address", re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")),
+    ("a street address", re.compile(
+        r"\b\d{1,6}\s+\w+(?:\s+\w+){0,4}\s+"
+        r"(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|"
+        r"ct|court|way|pl|place|apt|suite|ste|unit|ter|terrace|cir|circle|"
+        r"hwy|highway|pkwy|parkway|sq|square|trl|trail|loop|row|crescent)\b",
+        re.I)),
+    ("a phone number", re.compile(r"\+?\d[\d\-.\s()]{6,}\d")),
+)
+
+
+def sensitive_content(reply):
+    """If the reply looks like it leaks something that must not be auto-sent
+    without review, return a short label; otherwise None."""
+    if not reply:
+        return None
+    for label, rx in _SENSITIVE_PATTERNS:
+        if rx.search(reply):
+            return label
+    return None
+
+
 def enforce_gate(parsed):
     """The safety gate. Takes a (possibly untrusted) dict, returns a normalized
     (level, auto_send, reply, reason) tuple that can never auto-send unsafely.
@@ -104,6 +137,12 @@ def enforce_gate(parsed):
         auto = False
         if level == "RED":
             reply = ""  # never stage a reply for RED
+    elif auto:
+        # GREEN + auto: refuse to auto-send a reply that leaks sensitive content.
+        leak = sensitive_content(reply)
+        if leak:
+            auto = False
+            reason = "auto-send withheld: reply contains %s; routed to draft" % leak
     return (level, auto, reply, reason)
 
 
