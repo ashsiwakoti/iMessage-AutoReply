@@ -1,0 +1,32 @@
+# ---------------------------------------------------------------------------
+# NEVER commit the real config. It holds the Anthropic API key, the allow-list,
+# and the master switches. Only config/config.example.sh is tracked.
+# ---------------------------------------------------------------------------
+config/config.sh
+config/config.local.sh
+*.local.sh
+
+# Anything that looks like a real secret, just in case
+*.key
+.env
+.env.*
+
+# Local runtime state (the tool writes this under XDG, but ignore any stray
+# copies that land in the repo during development/testing).
+state/
+*.watermark
+drafts.jsonl
+gate.log
+
+# Generated launchd agent (only the .template is tracked)
+launchd/*.plist
+
+# Test scratch
+tests/tmp/
+tests/*.db
+
+# OS / editor cruft
+.DS_Store
+*.swp
+__pycache__/
+*.pyc
