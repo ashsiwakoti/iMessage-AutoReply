@@ -89,7 +89,10 @@ OUTPUT_SCHEMA = {
 # otherwise-auto-sendable GREEN reply to a draft. They only ever flip
 # auto_send true -> false (safe direction), never the reverse.
 _SENSITIVE_PATTERNS = (
-    ("a link", re.compile(r"https?://|www\.", re.I)),
+    ("a link", re.compile(
+        r"https?://|www\.|"
+        # scheme-less domains: models frequently omit the http:// prefix.
+        r"\b[\w-]+\.(?:com|net|org|io|co|me|app|dev|edu|gov|ly|gg|xyz)\b", re.I)),
     ("money/payment info", re.compile(
         r"\$\s?\d|\b(venmo|zelle|cash\s?app|paypal|account\s+number|"
         r"routing\s+number|wire\s+transfer)\b", re.I)),
@@ -131,7 +134,11 @@ def enforce_gate(parsed):
     if not isinstance(reason, str):
         reason = str(reason)
 
-    auto = bool(parsed.get("auto_send", False))
+    # Require a REAL JSON boolean true. A model that returns auto_send as the
+    # string "false" (or any non-empty string, or a number) must never be
+    # treated as truthy — bool("false") is True, which would flip in the unsafe
+    # direction. `is True` accepts only a genuine boolean true.
+    auto = parsed.get("auto_send") is True
     # Defense in depth: ONLY green may auto-send.
     if level != "GREEN":
         auto = False

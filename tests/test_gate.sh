@@ -374,7 +374,7 @@ seed_watermark "garbage"
 "$BIN" run >/dev/null || true   # cmd_run returns nonzero by design here
 assert_eq "$(count_lines "$SEND_LOG")" "0" "corrupt watermark sends nothing"
 assert_eq "$(cat "$WATERMARK")" "garbage" "corrupt watermark left untouched for repair"
-grep -q 'watermark is not a number' "$STATE_DIR/gate.log" || fail "should log the corruption"
+grep -q 'not a number' "$STATE_DIR/gate.log" || fail "should log the corruption"
 ok "watermark integrity guard"
 
 # --- 13. empty reply field must not slide the reason into the reply slot -----
@@ -417,5 +417,185 @@ assert_eq "$(count_lines "$SEND_LOG")" "0" "address-leaking GREEN is never auto-
 grep -q '+15550001111' "$DRAFTS" || fail "address-leaking GREEN to allow-listed handle became a draft"
 grep -q '742 Evergreen Terrace' "$DRAFTS" || fail "the drafted reply text is preserved for review"
 ok "sensitive-reply backstop (orchestrator)"
+
+# --- 15. single-instance lock prevents concurrent duplicate processing ------
+echo "[15] a held lock makes a concurrent run a no-op (no double-send)"
+reset_state
+make_config "true" "false"
+seed_watermark 1
+mkdir -p "$STATE_DIR/.lock"
+printf '%s\n' "$$" > "$STATE_DIR/.lock/pid"   # this test process is alive => lock held
+"$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "locked run sends nothing"
+assert_eq "$(cat "$WATERMARK")" "1" "locked run does not advance the watermark"
+grep -q 'another instance holds the lock' "$STATE_DIR/gate.log" || fail "should log the lock contention"
+rm -rf "$STATE_DIR/.lock"
+ok "single-instance lock"
+
+# --- 16. empty/truncated watermark fails closed (no history replay) ---------
+echo "[16] an empty (0-byte) watermark fails closed instead of replaying history"
+reset_state
+make_config "true" "false"
+mkdir -p "$STATE_DIR"
+: > "$WATERMARK"                      # exactly what a partial write after a crash leaves
+"$BIN" run >/dev/null || true        # returns nonzero by design
+assert_eq "$(count_lines "$SEND_LOG")" "0" "empty watermark sends nothing"
+[ -s "$WATERMARK" ] && fail "empty watermark must be left untouched for repair" || true
+grep -q 'watermark is empty or not a number' "$STATE_DIR/gate.log" || fail "should log the empty-watermark refusal"
+ok "empty watermark fail-closed"
+
+# --- 17. first run with an unreadable chat.db does NOT baseline to 0 ---------
+echo "[17] first run with an unreadable chat.db refuses (no baseline-to-0 replay seed)"
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+DRY_RUN="false"
+ALLOWLIST=( "+15550001111" )
+CHATDB="$TMP/does-not-exist.db"
+EOF
+"$BIN" run >/dev/null || true
+[ -f "$WATERMARK" ] && fail "must NOT create a watermark when chat.db can't be read" || true
+assert_eq "$(count_lines "$SEND_LOG")" "0" "unreadable db sends nothing"
+grep -q 'could not read chat.db to baseline' "$STATE_DIR/gate.log" || fail "should log the read failure"
+ok "no baseline-to-0 on unreadable db"
+
+# --- 18. group / NULL-handle message: real text reaches the gate, never sent -
+echo "[18] a NULL-handle (group) message reaches the classifier with real text, never auto-sends"
+NULLDB="$TMP/nullh.db"
+python3 - "$NULLDB" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("""
+CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB,
+  handle_id INTEGER, is_from_me INTEGER, date INTEGER);
+""")
+# handle_id points to a nonexistent handle row => COALESCE(h.id,'') => ''
+c.execute("INSERT INTO message (ROWID,text,attributedBody,handle_id,is_from_me)"
+          " VALUES (?,?,?,?,?)", (2, "what time?", None, 99, 0))
+c.commit(); c.close()
+PY
+ECHOSTUB="$TMP/echo_classify.py"
+cat > "$ECHOSTUB" <<'PY'
+import argparse, base64, sys
+p = argparse.ArgumentParser(); p.add_argument("--handle", default=""); p.add_argument("--text-b64", required=True)
+a = p.parse_args()
+text = base64.b64decode(a.text_b64).decode("utf-8", "replace")
+b = lambda s: base64.b64encode(s.encode()).decode()
+# YELLOW so it always drafts; echo what we received so the test can verify it.
+sys.stdout.write("\t".join(["YELLOW", "false", b("draft"),
+                            b("GOTTEXT[" + text + "]HANDLE[" + a.handle + "]")]) + "\n")
+PY
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+DRY_RUN="false"
+ALLOWLIST=( "+15550001111" )
+CHATDB="$NULLDB"
+EOF
+seed_watermark 1
+CLASSIFIER_CMD="python3 $ECHOSTUB" CHATDB="$NULLDB" "$BIN" run >/dev/null
+assert_eq "$(count_lines "$SEND_LOG")" "0" "null-handle message is never auto-sent"
+grep -Fq 'GOTTEXT[what time?]' "$DRAFTS" || fail "classifier must receive the REAL text, not an empty/shifted field"
+grep -Fq 'HANDLE[]' "$DRAFTS" || fail "a NULL handle must arrive empty, not as base64 garbage"
+ok "group/null-handle parsed without field-slide"
+
+# --- 19. state dir and files are owner-only (no PII leak to other users) -----
+echo "[19] state dir is 0700 and drafts/log are 0600"
+reset_state
+make_config "true" "false"
+seed_watermark 1
+"$BIN" run >/dev/null
+perm() { python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }
+assert_eq "$(perm "$STATE_DIR")" "700" "state dir is 0700"
+assert_eq "$(perm "$DRAFTS")" "600" "drafts.jsonl is 0600"
+assert_eq "$(perm "$STATE_DIR/gate.log")" "600" "gate.log is 0600"
+ok "state files are owner-only"
+
+# --- 20. launchd logs live outside the repo and are gitignored --------------
+echo "[20] launchd template logs are out-of-repo and gitignored"
+PLIST="$REPO_ROOT/launchd/com.example.imessage-reply-gate.plist.template"
+grep -q '__REPO_ROOT__/launchd-stdout.log' "$PLIST" && fail "launchd stdout log must not be inside the repo" || true
+grep -q '__REPO_ROOT__/launchd-stderr.log' "$PLIST" && fail "launchd stderr log must not be inside the repo" || true
+grep -Eq 'launchd-.*\.log' "$REPO_ROOT/.gitignore" || fail "launchd-*.log must be gitignored as a backstop"
+ok "launchd logs out-of-repo + gitignored"
+
+# --- 21. watermark above newest ROWID (db restored) re-baselines ------------
+echo "[21] a watermark above the newest ROWID re-baselines instead of silently skipping"
+reset_state
+make_config "true" "false"           # CHATDB's newest inbound ROWID is 6
+seed_watermark 9999
+"$BIN" run >/dev/null
+grep -q 'chat.db reset/restored' "$STATE_DIR/gate.log" || fail "should warn that watermark > newest"
+assert_eq "$(cat "$WATERMARK")" "6" "watermark re-baselined to the newest ROWID"
+assert_eq "$(count_lines "$SEND_LOG")" "0" "re-baseline does not replay/auto-send history"
+ok "rowid-reset detection"
+
+# --- 22. MAX_PER_PASS bounds messages processed per pass --------------------
+echo "[22] MAX_PER_PASS caps how many messages a single pass classifies"
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+DRY_RUN="true"
+MAX_PER_PASS="2"
+ALLOWLIST=( "+15550001111" )
+CHATDB="$CHATDB"
+EOF
+seed_watermark 1                      # inbound rows 2,3,4,5,6 = 5 messages
+"$BIN" run >/dev/null
+LOG="$STATE_DIR/gate.log"
+assert_eq "$(grep -c 'DRY_RUN would' "$LOG")" "2" "only MAX_PER_PASS=2 messages processed this pass"
+grep -q 'reached MAX_PER_PASS' "$LOG" || fail "should log when the cap is hit"
+assert_eq "$(cat "$WATERMARK")" "3" "watermark advances only over the 2 processed rows"
+"$BIN" run >/dev/null                 # next pass picks up the next batch
+assert_eq "$(grep -c 'DRY_RUN would' "$LOG")" "4" "second pass processes the next 2"
+ok "per-pass cost cap"
+
+# --- 23. enforce_gate requires a REAL boolean auto_send ---------------------
+echo "[23] enforce_gate: a non-boolean auto_send never enables auto-send"
+python3 - "$REPO_ROOT/lib" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import classify
+# string "false" must NOT be truthy-true (bool("false") is True — the trap)
+_, a1, _, _ = classify.enforce_gate({"level":"GREEN","auto_send":"false","reply":"ok","reason":"r"})
+assert a1 is False, ("string 'false' must not auto_send", a1)
+# any non-bool (int, "true" string) must NOT enable auto_send
+_, a2, _, _ = classify.enforce_gate({"level":"GREEN","auto_send":1,"reply":"ok","reason":"r"})
+assert a2 is False, ("int 1 must not auto_send", a2)
+_, a3, _, _ = classify.enforce_gate({"level":"GREEN","auto_send":"true","reply":"ok","reason":"r"})
+assert a3 is False, ("string 'true' must not auto_send", a3)
+# a genuine boolean true still works
+_, a4, _, _ = classify.enforce_gate({"level":"GREEN","auto_send":True,"reply":"ok","reason":"r"})
+assert a4 is True, ("real bool True must auto_send", a4)
+# scheme-less link in a GREEN reply is still downgraded
+_, a5, _, _ = classify.enforce_gate({"level":"GREEN","auto_send":True,"reply":"meet at example.com","reason":"r"})
+assert a5 is False, ("scheme-less link must downgrade", a5)
+print("bool-ok")
+PY
+ok "strict boolean auto_send (+ scheme-less link downgrade)"
+
+# --- 24. an invalid WATCH_INTERVAL never kills the watch loop ---------------
+echo "[24] a non-numeric WATCH_INTERVAL is normalized to 15 (watcher survives)"
+reset_state
+cat > "$IMSG_CONFIG" <<EOF
+ANTHROPIC_API_KEY="dummy-key"
+ENABLED="true"
+DRY_RUN="true"
+WATCH_INTERVAL="not-a-number"
+ALLOWLIST=( "+15550001111" )
+CHATDB="$CHATDB"
+EOF
+seed_watermark 6                      # nothing to process; we only check the loop survives
+"$BIN" watch >/dev/null 2>&1 &
+WPID=$!
+sleep 1
+kill "$WPID" 2>/dev/null || true
+wait "$WPID" 2>/dev/null || true
+grep -q 'polling every 15s' "$STATE_DIR/gate.log" || fail "invalid WATCH_INTERVAL should normalize to 15"
+ok "watch-interval guard"
 
 echo "== all $PASS checks passed =="

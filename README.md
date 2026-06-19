@@ -28,7 +28,17 @@ your texting style. The Anthropic API is called with the Python standard library
   mode — the tool never writes to or locks `chat.db`.
 - **Never replies to your history.** The first run baselines a watermark to your
   newest message; the watermark advances only *after* a pass acts, so a crash
-  re-reads rather than skips.
+  re-reads rather than skips. Crash recovery is therefore *at-least-once*: a
+  SIGKILL partway through a pass can re-send the last message on the next run.
+  An empty/corrupt watermark **fails closed** (refuses to run) rather than
+  replaying history, and a single-instance lock stops a `watch` + manual `run`
+  from double-sending.
+- **`DRY_RUN` still advances the watermark.** Dry-run never sends, drafts, or
+  notifies, but it *does* move the watermark past every message it classifies.
+  So when you flip `DRY_RUN="false"`, the gate acts only on messages received
+  *after* the switch — it does not retro-act on what you watched during the trial.
+- **Cost ceiling.** At most `MAX_PER_PASS` messages (default 50) are classified
+  per pass; the rest roll to the next pass, so a flood can't run up the API bill.
 
 ## Requirements & limits
 
