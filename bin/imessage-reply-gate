@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# imessage-reply-gate — classify inbound iMessages with Claude Opus 4.8 and
+# auto-reply ONLY to safe (GREEN) messages from allow-listed contacts.
+#
+# Subcommands:
+#   run      one pass over new messages
+#   watch    loop run on an interval
+#   status   print switches, watermark, and recent activity
+#
+# Safety model:
+#   * ENABLED must be true or the tool does nothing.
+#   * DRY_RUN logs what it WOULD do and never sends/drafts/notifies.
+#   * Only GREEN + on the allow-list + not DRY_RUN auto-sends. Everything else
+#     is drafted-for-review or notify-only. Unknown senders never auto-send.
+#
+# Routing per message:
+#   GREEN  + auto_send + allow-listed   -> SEND     (live) / WOULD SEND   (dry)
+#   GREEN  (stranger or not auto_send)  -> DRAFT    + notify
+#   YELLOW                              -> DRAFT    + notify
+#   RED / unknown                       -> NOTIFY   only
+#
+# Sending and notifying go through AppleScript/osascript on macOS. Both are
+# overridable via IMSG_SEND_CMD / IMSG_NOTIFY_CMD (used by the offline test).
+
+set -euo pipefail
+
+# --- locate repo + libs ----------------------------------------------------
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB_DIR="$REPO_ROOT/lib"
+CONFIG_FILE="${IMSG_CONFIG:-$REPO_ROOT/config/config.sh}"
+
+# --- load config -----------------------------------------------------------
+load_config() {
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "error: config not found at $CONFIG_FILE" >&2
+    echo "  copy config/config.example.sh to config/config.sh and edit it." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+
+  # Defaults — both master switches are OFF unless explicitly enabled.
+  ENABLED="${ENABLED:-false}"
+  DRY_RUN="${DRY_RUN:-false}"
+  ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-opus-4-8}"
+  ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
+  CHATDB="${CHATDB:-$HOME/Library/Messages/chat.db}"
+  WATCH_INTERVAL="${WATCH_INTERVAL:-15}"
+  # ALLOWLIST may be unset; normalize to an empty array.
+  if ! declare -p ALLOWLIST >/dev/null 2>&1; then
+    ALLOWLIST=()
+  fi
+
+  export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
+  export ANTHROPIC_MODEL ANTHROPIC_BASE_URL CHATDB
+
+  # Classifier command (overridable so tests can stub the model).
+  CLASSIFIER_CMD="${CLASSIFIER_CMD:-python3 $LIB_DIR/classify.py}"
+}
+
+# --- state (XDG) -----------------------------------------------------------
+init_state() {
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/imessage-reply-gate"
+  mkdir -p "$STATE_DIR"
+  WATERMARK_FILE="$STATE_DIR/watermark"
+  DRAFTS_FILE="$STATE_DIR/drafts.jsonl"
+  LOG_FILE="$STATE_DIR/gate.log"
+}
+
+log() {
+  local line
+  line="$(date '+%Y-%m-%dT%H:%M:%S') $*"
+  printf '%s\n' "$line" >> "$LOG_FILE"
+  printf '%s\n' "$line"
+}
+
+# --- small helpers ---------------------------------------------------------
+b64decode() {
+  # Portable base64 decode (avoids GNU -d vs BSD -D differences).
+  python3 -c 'import sys,base64; sys.stdout.write(base64.b64decode(sys.argv[1]).decode("utf-8","replace"))' "$1"
+}
+
+read_messages() {
+  python3 "$LIB_DIR/read_messages.py" --db "$CHATDB" "$@"
+}
+
+run_classifier() {
+  # args: <handle> <text-b64>  -> prints "LEVEL\tAUTO\tB64REPLY\tB64REASON"
+  local handle="$1" text_b64="$2"
+  local -a cmd
+  read -r -a cmd <<< "$CLASSIFIER_CMD"
+  "${cmd[@]}" --handle "$handle" --text-b64 "$text_b64"
+}
+
+in_allowlist() {
+  local handle="$1" entry
+  for entry in ${ALLOWLIST[@]+"${ALLOWLIST[@]}"}; do
+    [ "$entry" = "$handle" ] && return 0
+  done
+  return 1
+}
+
+# --- side effects (overridable for tests) ----------------------------------
+send_message() {
+  local handle="$1" text="$2"
+  if [ -n "${IMSG_SEND_CMD:-}" ]; then
+    "$IMSG_SEND_CMD" "$handle" "$text"
+    return $?
+  fi
+  # macOS: send via Messages over iMessage.
+  osascript \
+    -e 'on run {targetHandle, msgText}' \
+    -e '  tell application "Messages"' \
+    -e '    set targetService to 1st account whose service type = iMessage' \
+    -e '    set targetBuddy to participant targetHandle of targetService' \
+    -e '    send msgText to targetBuddy' \
+    -e '  end tell' \
+    -e 'end run' \
+    "$handle" "$text"
+}
+
+notify() {
+  local title="$1" message="$2"
+  if [ -n "${IMSG_NOTIFY_CMD:-}" ]; then
+    "$IMSG_NOTIFY_CMD" "$title" "$message"
+    return 0
+  fi
+  # macOS notification; never fail the pass if this errors.
+  osascript -e "display notification \"${message//\"/\\\"}\" with title \"${title//\"/\\\"}\"" >/dev/null 2>&1 || true
+}
+
+save_draft() {
+  local handle="$1" level="$2" reply="$3" reason="$4"
+  python3 - "$handle" "$level" "$reply" "$reason" >> "$DRAFTS_FILE" <<'PY'
+import json, sys, datetime
+handle, level, reply, reason = sys.argv[1:5]
+print(json.dumps({
+    "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+    "handle": handle,
+    "level": level,
+    "reply": reply,
+    "reason": reason,
+}))
+PY
+}
+
+# --- per-message routing ---------------------------------------------------
+process_message() {
+  local rowid="$1" handle="$2" text_b64="$3"
+  local out level auto b64reply b64reason
+  out="$(run_classifier "$handle" "$text_b64" 2>/dev/null || true)"
+  IFS=$'\t' read -r level auto b64reply b64reason <<< "$out"
+
+  # Defensive normalization (the classifier already fails safe, but the
+  # orchestrator never trusts its output blindly).
+  case "$level" in
+    GREEN|YELLOW|RED) ;;
+    *) level="RED"; auto="false"; b64reply=""; b64reason="" ;;
+  esac
+  [ "$level" = "GREEN" ] || auto="false"   # only GREEN may auto-send
+
+  # Decide the action.
+  local action
+  if [ "$level" = "GREEN" ] && [ "$auto" = "true" ] && in_allowlist "$handle"; then
+    action="SEND"
+  elif [ "$level" = "GREEN" ] || [ "$level" = "YELLOW" ]; then
+    action="DRAFT"
+  else
+    action="NOTIFY"
+  fi
+
+  if [ "$DRY_RUN" = "true" ]; then
+    log "DRY_RUN would $action [$level] rowid=$rowid from=$handle"
+    return 0
+  fi
+
+  local reply reason
+  reply="$(b64decode "${b64reply:-}")"
+  reason="$(b64decode "${b64reason:-}")"
+
+  case "$action" in
+    SEND)
+      if send_message "$handle" "$reply"; then
+        log "SENT [$level] rowid=$rowid to=$handle"
+      else
+        log "SEND FAILED rowid=$rowid to=$handle -> saving draft + notifying"
+        save_draft "$handle" "$level" "$reply" "$reason"
+        notify "iMessage send failed ($level)" "$handle — saved a draft instead"
+      fi
+      ;;
+    DRAFT)
+      save_draft "$handle" "$level" "$reply" "$reason"
+      log "DRAFT [$level] rowid=$rowid from=$handle"
+      notify "iMessage draft ($level)" "$handle — review before sending"
+      ;;
+    NOTIFY)
+      log "NOTIFY [$level] rowid=$rowid from=$handle"
+      notify "iMessage needs you ($level)" "$handle — $reason"
+      ;;
+  esac
+}
+
+# --- subcommands -----------------------------------------------------------
+cmd_run() {
+  load_config
+  init_state
+
+  if [ "$ENABLED" != "true" ]; then
+    log "ENABLED is not true — doing nothing"
+    return 0
+  fi
+
+  # First run baselines to the newest message so we never reply to history.
+  if [ ! -f "$WATERMARK_FILE" ]; then
+    local newest
+    newest="$(read_messages --newest || echo 0)"
+    : "${newest:=0}"
+    printf '%s\n' "$newest" > "$WATERMARK_FILE"
+    log "first run: baselined watermark to $newest (no messages processed)"
+    return 0
+  fi
+
+  local last maxseen
+  last="$(cat "$WATERMARK_FILE")"
+  : "${last:=0}"
+  maxseen="$last"
+
+  local rowid handle text_b64
+  while IFS=$'\t' read -r rowid handle text_b64; do
+    [ -z "${rowid:-}" ] && continue
+    process_message "$rowid" "$handle" "$text_b64"
+    if [ "$rowid" -gt "$maxseen" ]; then
+      maxseen="$rowid"
+    fi
+  done < <(read_messages --since "$last")
+
+  # Advance the watermark only AFTER acting on the whole pass, so a crash
+  # re-reads rather than skips.
+  printf '%s\n' "$maxseen" > "$WATERMARK_FILE"
+}
+
+cmd_watch() {
+  load_config
+  init_state
+  log "watch: polling every ${WATCH_INTERVAL}s (ENABLED=$ENABLED DRY_RUN=$DRY_RUN)"
+  while true; do
+    cmd_run || log "run error (continuing)"
+    sleep "$WATCH_INTERVAL"
+  done
+}
+
+cmd_status() {
+  load_config
+  init_state
+  echo "imessage-reply-gate status"
+  echo "  config file : $CONFIG_FILE"
+  echo "  ENABLED     : $ENABLED"
+  echo "  DRY_RUN     : $DRY_RUN"
+  echo "  model       : $ANTHROPIC_MODEL"
+  echo "  api key set : $([ -n "$ANTHROPIC_API_KEY" ] && echo yes || echo NO)"
+  echo "  chat.db     : $CHATDB $([ -f "$CHATDB" ] && echo '(found)' || echo '(MISSING — need Full Disk Access)')"
+  echo "  allow-list  : ${#ALLOWLIST[@]} handle(s)"
+  echo "  state dir   : $STATE_DIR"
+  if [ -f "$WATERMARK_FILE" ]; then
+    echo "  watermark   : $(cat "$WATERMARK_FILE")"
+  else
+    echo "  watermark   : (none — first run will baseline)"
+  fi
+  if [ -f "$DRAFTS_FILE" ]; then
+    echo "  drafts      : $(wc -l < "$DRAFTS_FILE" | tr -d ' ') saved"
+  else
+    echo "  drafts      : 0 saved"
+  fi
+  if [ -f "$LOG_FILE" ]; then
+    echo "  recent log  :"
+    tail -n 5 "$LOG_FILE" | sed 's/^/    /'
+  fi
+}
+
+usage() {
+  cat >&2 <<EOF
+usage: imessage-reply-gate <run|watch|status>
+
+  run      process new inbound messages once
+  watch    run continuously every WATCH_INTERVAL seconds
+  status   show switches, watermark, and recent activity
+EOF
+  exit 2
+}
+
+main() {
+  local sub="${1:-}"
+  case "$sub" in
+    run)    cmd_run ;;
+    watch)  cmd_watch ;;
+    status) cmd_status ;;
+    ""|-h|--help) usage ;;
+    *) echo "unknown subcommand: $sub" >&2; usage ;;
+  esac
+}
+
+main "$@"
